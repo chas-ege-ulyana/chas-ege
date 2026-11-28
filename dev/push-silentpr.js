@@ -250,7 +250,132 @@ function pruneAccepted(sourceRemote, srcRef, sourceSha, why) {
     return true;
   }
   console.log('   ❌ Ошибка удаления ветки source');
+  console.log(`   Выполнить вручную (у кого есть права): git push ${sourceRemote} --delete ${srcRef}`);
   return false;
+}
+
+// ---------- --prune-merged: целевой PR смёржен ----------
+// Достаточно одного признака:
+//   а) голова target — предок интеграционной ветки upstream: PR вливаются merge-коммитом,
+//      голова смёрженного PR — предок devel (md/silentpr.md); doc-PR — предок md-ветки (md/review_batch.md);
+//   б) у коммита silentpr есть трейлер Pull-Request-URL, gh установлен и говорит MERGED,
+//      и голова того PR — именно targetRemote/branchName (чужие трейлеры из cherry-pick не в счёт).
+// Нет gh / нет трейлера / нет достоверных данных — молча не удаляем: пусть переносчик разбирается сам.
+
+function parseGithubUrl(url) {
+  const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec((url || '').trim());
+  return m ? { owner: m[1], repo: m[2] } : null;
+}
+// URL берём из config, а не `git remote get-url`: get-url применяет url.*.insteadOf,
+// и переписанный на локальный путь/ssh-зеркало URL уже не распарсить в owner/repo.
+function remoteOwner(remote) {
+  const p = parseGithubUrl(gitOut(['config', '--get', `remote.${remote}.url`]));
+  return p ? p.owner : null;
+}
+
+let _upstream; // undefined — ещё не искали; null — не нашли
+function upstreamRepo() {
+  if (_upstream !== undefined) return _upstream;
+  const remotes = (gitOut(['remote']) || '').split('\n').filter(Boolean);
+  let found = null;
+  if (remotes.includes('upstream'))
+    found = { remote: 'upstream', ...(parseGithubUrl(gitOut(['config', '--get', 'remote.upstream.url'])) || { owner: null, repo: null }) };
+  else for (const r of remotes) {
+    const p = parseGithubUrl(gitOut(['config', '--get', `remote.${r}.url`]));
+    if (p && p.owner.toLowerCase() === 'nickkolok' && p.repo.toLowerCase() === 'chas-ege') { found = { remote: r, ...p }; break; }
+  }
+  _upstream = found;
+  return found;
+}
+
+// Интеграционные ветки: devel и ветка документации. Fetch раз за запуск, явным refspec
+// (как fetchTargetBranch). Репозиторий между запусками сохраняется: при упавшем fetch
+// берём локальный кэш — предок старого devel является предком и нового (devel не force-push'ат),
+// так что признак (а) с кэшем консервативен: лишнего не снесёт, свежий мёрж подберёт следующий запуск.
+const INTEGRATION_BRANCHES = ['devel', 'md-qwen-repo-structure'];
+let _integration;
+function integrationHeads() {
+  if (_integration) return _integration;
+  _integration = [];
+  const up = upstreamRepo();
+  if (!up) return _integration;
+  for (const b of INTEGRATION_BRANCHES) {
+    git(['fetch', '--quiet', up.remote, `+refs/heads/${b}:refs/remotes/${up.remote}/${b}`]);
+    const sha = revparse(`refs/remotes/${up.remote}/${b}`);
+    if (sha) _integration.push({ name: `${up.remote}/${b}`, sha });
+  }
+  return _integration;
+}
+
+let _ghOk;
+function ghAvailable() {
+  if (_ghOk !== undefined) return _ghOk;
+  _ghOk = spawnSync('gh', ['--version'], { encoding: 'utf8', timeout: 15000 }).status === 0;
+  if (!_ghOk) console.log('ℹ️  gh не найден — признак (б) --prune-merged недоступен, работает только (а).');
+  return _ghOk;
+}
+const _ghPrCache = new Map();
+let _ghWarned = false;
+function ghPrInfo(owner, repo, num) {
+  const key = `${owner}/${repo}#${num}`.toLowerCase();
+  if (_ghPrCache.has(key)) return _ghPrCache.get(key);
+  const r = spawnSync('gh', ['pr', 'view', String(num), '--repo', `${owner}/${repo}`, '--json', 'state,headRefName,headRepositoryOwner'],
+    { encoding: 'utf8', timeout: 30000, input: '', env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' } });
+  let v = null;
+  if (r.status === 0) { try { v = JSON.parse(r.stdout); } catch (e) { v = null; } }
+  else if (!_ghWarned) { _ghWarned = true; console.log('ℹ️  gh pr view не сработал (вход? сеть?) — признак (б) пропускается.'); }
+  _ghPrCache.set(key, v);
+  return v;
+}
+
+// Трейлеры Pull-Request-URL из сообщений коммитов диапазона. Разбираем %B сами, а не
+// %(trailers:key=...): формат %(trailers) появился в git 2.22, а на серверах встречается и старше.
+// Ложные срабатывания (цитата трейлера в теле) отсекает сверка головы PR с target ниже.
+function prUrlsFromTrailers(rangeArgs) {
+  const out = gitOut(['log', '--format=%B%x00', ...rangeArgs]);
+  if (out === null) return [];
+  const seen = new Set(), res = [];
+  for (const msg of out.split('\0')) {
+    for (const line of msg.split('\n')) {
+      const m = /^Pull-Request-URL:[ \t]*https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/i.exec(line.trim());
+      if (!m) continue;
+      const key = `${m[1]}/${m[2]}#${m[3]}`.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      res.push({ owner: m[1], repo: m[2], num: m[3] });
+    }
+  }
+  return res;
+}
+
+function mergedTargetVerdict(st, sourceSha, targetRemote, branchName) {
+  // (а) — только при достоверном состоянии target (как и остальные разрушительные действия).
+  if (st.exists && st.certain && st.sha)
+    for (const h of integrationHeads())
+      if (gitOk(['merge-base', '--is-ancestor', st.sha, h.sha]))
+        return `PR смёржен: голова target — предок ${h.name} (признак а)`;
+  // (б)
+  if (!ghAvailable()) return null;
+  const heads = integrationHeads();
+  const devel = heads.find((h) => h.name.endsWith('/devel'));
+  // Коммиты самого silentpr: над головой target; если ветки target уже нет (GitHub часто
+  // удаляет её при мёрже) — всё, чего нет в интеграционных ветках. Полную историю не сканируем:
+  // в ней трейлеры чужих давно смёрженных PR.
+  const range = st.sha ? [`${st.sha}..${sourceSha}`]
+    : devel ? [sourceSha, '--not', ...heads.map((h) => h.sha)] : null;
+  if (!range) return null;
+  const tOwner = remoteOwner(targetRemote);
+  if (!tOwner) return null; // не с чем сверить голову PR — не рискуем
+  const up = upstreamRepo();
+  for (const u of prUrlsFromTrailers(range)) {
+    if (up && up.owner && (u.owner.toLowerCase() !== up.owner.toLowerCase() || u.repo.toLowerCase() !== up.repo.toLowerCase())) continue;
+    const info = ghPrInfo(u.owner, u.repo, u.num);
+    if (!info || info.state !== 'MERGED') continue;
+    const headOwner = info.headRepositoryOwner && info.headRepositoryOwner.login;
+    if (!headOwner || headOwner.toLowerCase() !== tOwner.toLowerCase() || info.headRefName !== branchName) continue;
+    return `PR #${u.num} смёржен по gh (признак б: Pull-Request-URL)`;
+  }
+  return null;
 }
 
 // ---------- интерактивный вопрос ----------
@@ -398,7 +523,7 @@ async function splitPush(base, targetRemote, branchName, sourceSha) {
 // ---------- main ----------
 async function main() {
   let sourceRemote = '', interactive = false, all = false, uiMode = 'safe', skipReverse = false, maxDiff = null;
-  let skipDiverged = false, listDiverged = false, pruneTrivial = false, pruneReverse = false;
+  let skipDiverged = false, listDiverged = false, pruneTrivial = false, pruneReverse = false, pruneMerged = false;
   const usage = (code) => {
     console.log(`Использование: ${process.argv[1]} [-i] <source_remote>`);
     console.log(`Пример: ${process.argv[1]} -i chas-ege-ulyana`);
@@ -410,6 +535,8 @@ async function main() {
     console.log('  --list-diverged    В конце вывести список diverged silentpr');
     console.log('  --prune-trivial    Автоматически удалять принятые целиком: голова silentpr == голова target');
     console.log('  --prune-reverse    Автоматически удалять принятые целиком: голова silentpr — предок головы target');
+    console.log('  --prune-merged     Автоматически удалять silentpr смёрженных PR: (а) голова target — предок');
+    console.log('                     upstream/devel (doc-PR — md-ветки); (б) трейлер Pull-Request-URL + gh: MERGED');
     console.log('  --max-diff-lines N Пропускать silentpr с диффом больше N строк (сумма + и −, бинарники не в счёт)');
     console.log('  --ui=top|safe|off  Строка состояния: top — панель вверху терминала;');
     console.log('                     safe (по умолчанию) — заголовок окна + строка перед каждым silentpr;');
@@ -430,6 +557,7 @@ async function main() {
     else if (a === '--list-diverged') listDiverged = true;
     else if (a === '--prune-trivial') pruneTrivial = true;
     else if (a === '--prune-reverse') pruneReverse = true;
+    else if (a === '--prune-merged') pruneMerged = true;
     else if (a === '--max-diff-lines' || a.startsWith('--max-diff-lines=')) {
       const v = a.includes('=') ? a.slice('--max-diff-lines='.length) : argv[++i];
       if (!/^\d+$/.test(v || '') || parseInt(v, 10) <= 0) { console.log(`--max-diff-lines ждёт положительное целое, получено: ${v}`); usage(1); }
@@ -488,8 +616,6 @@ async function main() {
     const isReverse = !equal && st.exists && st.certain && gitOk(['merge-base', '--is-ancestor', sourceSha, st.sha]);
     const isDiverged = st.exists && st.certain && !equal && !isReverse &&
       !gitOk(['merge-base', '--is-ancestor', st.sha, sourceSha]);
-    if (isDiverged) divergedRefs.push(ref);
-
     // Автоочистка принятых целиком — раньше фильтров: --prune-reverse сильнее --skip-reverse.
     if (equal && pruneTrivial && st.certain) {
       if (pruneAccepted(sourceRemote, srcRef, sourceSha, 'Голова silentpr совпадает с target (принят целиком)')) UI.deleted++;
@@ -501,6 +627,17 @@ async function main() {
       else UI.failed++;
       UI.draw(); console.log('-----------------------------------'); continue;
     }
+    if (pruneMerged) {
+      const why = mergedTargetVerdict(st, sourceSha, targetRemote, branchName);
+      if (why) {
+        if (pruneAccepted(sourceRemote, srcRef, sourceSha, why)) UI.deleted++;
+        else UI.failed++;
+        UI.draw(); console.log('-----------------------------------'); continue;
+      }
+    }
+
+    // Снесённые автоочисткой в список diverged не попадают.
+    if (isDiverged) divergedRefs.push(ref);
 
     // Ветки совпадают — молча пропускаем в любом режиме
     if (equal) { UI.skipped++; UI.draw(); continue; }
