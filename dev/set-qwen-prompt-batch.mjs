@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * set-qwen-prompt-batch.mjs — установить промпт сразу нескольким аккаунтам через API
- * (headless, без браузера и Chromium).
+ * set-qwen-prompt-batch.mjs — установить промпт и модель сразу нескольким аккаунтам
+ * через API (headless, без браузера и Chromium).
  *
  * Использование:
  *   node dev/set-qwen-prompt-batch.mjs Vega_the_grammarkeeper
@@ -18,10 +18,13 @@
  *
  * Пустые строки и строки, начинающиеся с #, игнорируются.
  *
+ * По умолчанию всем аккаунтам ставится модель qwen4-max (можно переопределить
+ * флагом --default-model ID; ID сверяется с каталогом /api/v2/models/).
+ *
  * Коды возврата:
  *   0 — все аккаунты обработаны успешно
  *   1 — хотя бы один аккаунт провалился (частичный успех)
- *   2 — неверные аргументы
+ *   2 — неверные аргументы / неизвестная модель
  *   3 — плохой файл промпта
  *   4 — не удалось прочитать credentials
  *
@@ -37,16 +40,18 @@ import path from 'node:path';
 import os from 'node:os';
 import {
     QwenApiError, readPromptFile, openSession, applyAccountConfig,
-    checkAccountConfig, fingerprint, INSTRUCTION_MAX_CHARS,
+    checkAccountConfig, listModels, fingerprint, INSTRUCTION_MAX_CHARS,
 } from './lib/qwen-api.mjs';
 
 const EXIT = { OK: 0, PARTIAL: 1, BAD_ARGS: 2, BAD_PROMPT: 3, BAD_CREDENTIALS: 4 };
 
 const SUPPL_DIR = path.join(os.homedir(), 'git', 'chas-ege-suppl', 'ai');
+const DEFAULT_MODEL = 'qwen4-max';
 
 const OPTIONS_SPEC = {
     name: { type: 'string' },
     'suppl-dir': { type: 'string', default: SUPPL_DIR },
+    'default-model': { type: 'string', default: DEFAULT_MODEL },
     check: { type: 'boolean', default: false },
     'no-token-cache': { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
@@ -55,14 +60,19 @@ const OPTIONS_SPEC = {
 function usage(stream = process.stdout) {
     stream.write([
         'Использование:',
-        '  node dev/set-qwen-prompt-batch.mjs <имя>',
+        '  node dev/set-qwen-prompt-batch.mjs <имя> [--default-model ID]',
         '',
         'Пример:',
         '  node dev/set-qwen-prompt-batch.mjs Vega_the_grammarkeeper',
+        '  node dev/set-qwen-prompt-batch.mjs Vega_the_grammarkeeper --default-model qwen4-max',
         '',
         'Скрипт ищет в <suppl-dir> (по умолчанию ~/git/chas-ege-suppl/ai/):',
         '  <имя>.prompt.txt      — мастер-промпт',
         '  <имя>.credentials.txt — список аккаунтов (login[ password])',
+        '',
+        'Что ставим:',
+        '  --default-model ID     модель по умолчанию (по умолчанию qwen4-max).',
+        '                         Сверяется с каталогом моделей Qwen.',
         '',
         'Флаги:',
         '  --check                только проверить, ничего не писать',
@@ -100,7 +110,7 @@ function parseCredentialsFile(file) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-async function processAccount({ account, promptText, check, useCache, cacheFile, baseUrl, timeoutMs }) {
+async function processAccount({ account, promptText, defaultModel, check, useCache, cacheFile, baseUrl, timeoutMs, availableModels }) {
     const tag = `${account.login} (строка ${account.line})`;
     try {
         const session = openSession({
@@ -113,22 +123,32 @@ async function processAccount({ account, promptText, check, useCache, cacheFile,
             onEvent: (m) => console.log(`  [${tag}] ${m}`),
         });
 
-        const want = { instruction: promptText };
+        const want = { instruction: promptText, model: defaultModel };
         const state = await checkAccountConfig(session, want);
 
-        if (state.instructionMatches === true) {
-            return { account, status: 'already-set', message: 'промпт уже установлен' };
+        const needInstruction = state.instructionMatches === false;
+        const needModel = state.modelMatches === false;
+
+        if (!needInstruction && !needModel) {
+            return { account, status: 'already-set', message: 'промпт и модель уже установлены' };
         }
 
         if (check) {
-            return { account, status: 'differs', message: 'промпт в аккаунте отличается' };
+            const diffs = [];
+            if (needInstruction) diffs.push('промпт');
+            if (needModel) diffs.push('модель');
+            return { account, status: 'differs', message: `отличается: ${diffs.join(', ')}` };
         }
 
         const res = await applyAccountConfig(session, want);
-        if (res.instructionChanged) {
-            return { account, status: 'set', message: 'промпт установлен' };
+        const changed = [];
+        if (res.instructionChanged) changed.push('промпт');
+        if (res.modelChanged) changed.push('модель');
+
+        if (changed.length > 0) {
+            return { account, status: 'set', message: `установлено: ${changed.join(', ')}` };
         } else {
-            return { account, status: 'already-set', message: 'промпт уже был таким же' };
+            return { account, status: 'already-set', message: 'уже было то же самое' };
         }
     } catch (e) {
         const errInfo = e instanceof QwenApiError ? `${e.code}: ${e.message}` : `${e.name}: ${e.message}`;
@@ -164,18 +184,19 @@ async function main() {
         process.exit(EXIT.BAD_ARGS);
     }
 
-    // Защита от path traversal
     if (name.includes('/') || name.includes('\\') || name.includes('..')) {
         console.error('Имя не должно содержать разделители путей или ..');
         process.exit(EXIT.BAD_ARGS);
     }
 
     const supplDir = values['suppl-dir'];
+    const defaultModel = values['default-model'];
     const promptFile = path.join(supplDir, `${name}.prompt.txt`);
     const credsFile = path.join(supplDir, `${name}.credentials.txt`);
 
     console.log(`Имя: ${name}`);
     console.log(`Каталог с файлами: ${supplDir}`);
+    console.log(`Модель по умолчанию: ${defaultModel}`);
 
     let prompt;
     try {
@@ -212,6 +233,32 @@ async function main() {
 
     if (values.check) console.log('Режим: --check (только проверка, без записи)');
 
+    // Проверяем каталог моделей ОДИН РАЗ на первый же аккаунт (через его токен),
+    // чтобы не молчать, если опечатка в --default-model.
+    let availableModels = [];
+    try {
+        const probeSession = openSession({
+            login: accounts[0].login,
+            password: accounts[0].password,
+            baseUrl, timeoutMs, useCache, cacheFile,
+            onEvent: (m) => console.log(`  [каталог] ${m}`),
+        });
+        availableModels = await listModels(probeSession);
+        if (availableModels.length > 0 && !availableModels.some(m => m.id === defaultModel)) {
+            console.error(`Неизвестная модель: ${defaultModel}.`);
+            console.error(`Доступны: ${availableModels.map(m => m.id).join(', ')}`);
+            process.exit(EXIT.BAD_ARGS);
+        }
+        if (availableModels.length > 0) {
+            console.log(`Каталог моделей получен (${availableModels.length} шт.), ${defaultModel} есть.`);
+        } else {
+            console.log('Каталог моделей пуст (недоступен) — проверку модели оставляем на сверку после записи.');
+        }
+    } catch (e) {
+        console.log(`Не удалось проверить каталог моделей (${e.code || e.name}): ${e.message}`);
+        console.log('  Проверю модель только сверкой после записи у каждого аккаунта.');
+    }
+
     console.log('');
 
     const results = [];
@@ -223,15 +270,17 @@ async function main() {
     for (let i = 0; i < accounts.length; i++) {
         const account = accounts[i];
         console.log(`[${i + 1}/${accounts.length}] ${account.login} (строка ${account.line})`);
-        
+
         const result = await processAccount({
             account,
             promptText: prompt.text,
+            defaultModel,
             check: values.check,
             useCache,
             cacheFile,
             baseUrl,
             timeoutMs,
+            availableModels,
         });
         results.push(result);
 
@@ -240,13 +289,13 @@ async function main() {
             console.log(`  ✗ ОШИБКА: ${result.message}`);
         } else if (result.status === 'set') {
             succeeded++;
-            console.log(`  ✓ Установлено`);
+            console.log(`  ✓ ${result.message}`);
         } else if (result.status === 'already-set') {
             alreadySet++;
-            console.log(`  ✓ Уже было так же`);
+            console.log(`  ✓ ${result.message}`);
         } else if (result.status === 'differs') {
             differs++;
-            console.log(`  ⚠ Отличается`);
+            console.log(`  ⚠ ${result.message}`);
         }
 
         if (i < accounts.length - 1) await sleep(1000);
@@ -256,11 +305,12 @@ async function main() {
     console.log('═══════════════════════════════════════');
     console.log('Сводка:');
     console.log(`  Всего аккаунтов: ${accounts.length}`);
+    console.log(`  Модель: ${defaultModel}`);
     if (values.check) {
-        console.log(`  Совпадает: ${alreadySet}`);
+        console.log(`  Совпадает полностью: ${alreadySet}`);
         console.log(`  Отличается: ${differs}`);
     } else {
-        console.log(`  Установлено: ${succeeded}`);
+        console.log(`  Установлено/обновлено: ${succeeded}`);
         console.log(`  Уже было так же: ${alreadySet}`);
     }
     console.log(`  Ошибок: ${failed}`);
