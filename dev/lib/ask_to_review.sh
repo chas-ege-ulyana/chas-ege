@@ -6,9 +6,10 @@
 # например:
 #   bash dev/lib/ask_to_review.sh Kira kira-auto 3677
 #
-# Профили Chromium ищутся в ../chas-ege-chromium-profiles/<префикс>-*,
-# из них выбирается случайный. Логин и пароль берутся из credentials.json
-# внутри папки профиля; если файла нет — полагаемся на сохранённую сессию.
+# Профили Chromium ищутся в ../chas-ege-chromium-profiles/: папка <префикс>
+# и папки <префикс>-* (например, marta-auto и marta-auto-2); из них выбирается
+# случайный. Логин и пароль берутся из credentials.json внутри папки профиля;
+# если файла нет — полагаемся на сохранённую сессию.
 #
 # Тонкие обёртки над этим скриптом: dev/ask_Yuliya_to_review.sh, dev/ask_Kira_to_review.sh, ...
 #
@@ -31,11 +32,11 @@ echo "Asking $NAME to review PR#$PR_NUMBER ..."
 
 PROFILE_DIR="../chas-ege-chromium-profiles"
 
-# Выбираем случайный профиль из существующих папок <префикс>-*
-profile=$(ls "$PROFILE_DIR" 2>/dev/null | grep "^${PROFILE_PREFIX}-" | shuf -n 1)
+# Выбираем случайный профиль из существующих папок <префикс> и <префикс>-*
+profile=$(ls "$PROFILE_DIR" 2>/dev/null | grep -E "^${PROFILE_PREFIX}(-|$)" | shuf -n 1)
 
 if [ -z "$profile" ]; then
-    echo "ERROR: No ${PROFILE_PREFIX}-* profiles found in $PROFILE_DIR"
+    echo "ERROR: No ${PROFILE_PREFIX} / ${PROFILE_PREFIX}-* profiles found in $PROFILE_DIR"
     exit 1
 fi
 
