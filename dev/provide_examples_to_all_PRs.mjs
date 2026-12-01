@@ -154,6 +154,68 @@ async function getRateLimit(token) {
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+// ─── Зеркало комментариев для Элларии (chas-ege-ellariya/chas-ege-comments) ───
+// Самая простая версия: если комментарии уже добыты (fetchPRComments),
+// пишем их в ../chas-ege-comments/fullJSON/<PR>.json; в конце прогона — push.
+// Если репозиторий-зеркало не склонирован — всё молча пропускается.
+const commentsMirrorRepoDir = path.resolve(projectRoot, '..', 'chas-ege-comments');
+const commentsMirrorDir = path.join(commentsMirrorRepoDir, 'fullJSON');
+
+function mirrorCommentsToFile(prNum, comments) {
+    try {
+        if (!fs.existsSync(commentsMirrorRepoDir)) return;
+        fs.mkdirSync(commentsMirrorDir, { recursive: true });
+        const filePath = path.join(commentsMirrorDir, `${prNum}.json`);
+        const payload = { pr_number: prNum, comments };
+        fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + '\n');
+    } catch (e) {
+        console.warn(`⚠️ comments mirror: не удалось записать PR #${prNum}: ${e.message}`);
+    }
+}
+
+async function pushCommentsMirror() {
+    if (!fs.existsSync(path.join(commentsMirrorRepoDir, '.git'))) {
+        console.log('ℹ️ comments mirror: репозиторий не найден, push пропускаем.');
+        return;
+    }
+    if (!fs.existsSync(commentsMirrorDir)) {
+        console.log('ℹ️ comments mirror: комментариев в этом прогоне не было, push пропускаем.');
+        return;
+    }
+    const git = (args) => execFileAsync('git', args, { cwd: commentsMirrorRepoDir, maxBuffer: 1024 * 1024 * 10 });
+    try {
+        await git(['add', 'fullJSON']);
+        let hasChanges = true;
+        try {
+            await git(['diff', '--cached', '--quiet']);
+            hasChanges = false;
+        } catch (e) {
+            // git diff --cached --quiet возвращает 1, если изменения есть
+        }
+        if (!hasChanges) {
+            console.log('ℹ️ comments mirror: изменений нет, коммитить нечего.');
+            return;
+        }
+        await git(['commit', '-m', `[script] comments mirror ${new Date().toISOString()}`]);
+        try {
+            await git(['push', 'origin', 'HEAD']);
+        } catch (pushError) {
+            console.warn(`⚠️ comments mirror: push отклонён (${pushError.message}), пробуем fetch + rebase...`);
+            await git(['fetch', 'origin']);
+            try {
+                await git(['rebase', 'origin/HEAD']);
+                await git(['push', 'origin', 'HEAD']);
+            } catch (rebaseError) {
+                try { await git(['rebase', '--abort']); } catch (e) { /* уже не в rebase */ }
+                throw rebaseError;
+            }
+        }
+        console.log('✅ comments mirror: push выполнен.');
+    } catch (e) {
+        console.warn(`⚠️ comments mirror: push не удался: ${e.message}`);
+    }
+}
+
 async function waitForRateLimitReset(token) {
     console.log('🛑 Rate limit почти исчерпан, делаем паузу...');
     const rateLimit = await getRateLimit(token);
@@ -364,6 +426,7 @@ async function fetchPRComments(prNum, token) {
             url = null;
         }
     }
+    mirrorCommentsToFile(prNum, comments);
     return comments;
 }
 
@@ -779,6 +842,8 @@ async function main() {
     printCallStats();
     console.log('==========================================');
     
+    await pushCommentsMirror();
+
     if (fatalError) {
         console.error('Fatal error in main:', fatalError.message);
         process.exit(1);
