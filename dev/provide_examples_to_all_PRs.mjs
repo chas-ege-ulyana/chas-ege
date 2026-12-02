@@ -242,29 +242,48 @@ async function fetchPRCrossReferences(prNum, token) {
     return events;
 }
 
-// Зеркальный проход по ВСЕМ открытым PR — независимо от кэшей примеров и gitstatus,
-// чтобы покрылись и [lib]/[script]/[doc] PR (в т.ч. собственные PR Элларии).
-// Комментарии заодно оседают в prCommentsCache: основной цикл их переиспользует.
-async function mirrorAllOpenPRs(prs, token) {
+// Состояние зеркала: при каком updated_at и когда дампился каждый PR.
+// Кэш ОТДЕЛЬНЫЙ от «примерных»: те пишутся и тогда, когда комментарии вообще не фетчились,
+// и по ним нельзя судить, есть ли свежий снимок комментариев.
+const commentsMirrorStateFilePath = path.join(projectRoot, '.comments-mirror-state.cache');
+// updated_at не обязана меняться от чужих упоминаний (cross-referenced) и части ревью-событий,
+// поэтому раз в сутки снимок обновляем принудительно, даже если PR «не менялся».
+const commentsMirrorFullRefreshMs = 24 * 60 * 60 * 1000;
+let commentsMirrorState = {};
+
+function loadCommentsMirrorState() {
     if (!fs.existsSync(commentsMirrorRepoDir)) {
-        console.log('ℹ️ comments mirror: репозиторий не найден, проход по всем PR пропускаем.');
+        console.log('ℹ️ comments mirror: репозиторий не найден, зеркало пропускаем.');
         return;
     }
-    console.log(`🪞 comments mirror: проход по всем ${prs.length} открытым PR...`);
-    let dumped = 0;
-    let failed = 0;
-    for (const pr of prs) {
-        const rl = await getRateLimit(token);
-        if (rl && rl.remaining < 50) await waitForRateLimitReset(token);
-        try {
-            await fetchPRComments(pr.number, token); // кэш + дамп (comments + reviews + cross-refs)
-            dumped++;
-        } catch (e) {
-            failed++;
-            console.warn(`⚠️ comments mirror: PR #${pr.number} не дампится: ${e.message}`);
-        }
+    if (!fs.existsSync(commentsMirrorStateFilePath)) return;
+    try {
+        commentsMirrorState = JSON.parse(fs.readFileSync(commentsMirrorStateFilePath, 'utf8'));
+        console.log(`Loaded ${Object.keys(commentsMirrorState).length} entries from comments-mirror-state cache.`);
+    } catch (e) {
+        console.warn('Could not parse comments-mirror-state cache:', e.message);
+        commentsMirrorState = {};
     }
-    console.log(`🪞 comments mirror: проход завершён (дампов: ${dumped}, ошибок: ${failed}).`);
+}
+
+// Дамп комментариев одного PR — до всех «примерных» скипов и независимо от gitstatus,
+// чтобы покрылись и [lib]/[script]/[doc] PR (в т.ч. собственные PR Элларии).
+// Комментарии заодно оседают в prCommentsCache: код ниже их переиспользует, без двойного фетча.
+async function mirrorPRComments(pr, token) {
+    try {
+        if (!fs.existsSync(commentsMirrorRepoDir)) return;
+        const key = pr.number.toString();
+        const entry = commentsMirrorState[key];
+        if (entry && entry.updated_at === pr.updated_at &&
+            Date.now() - new Date(entry.dumped_at).getTime() < commentsMirrorFullRefreshMs) {
+            return;
+        }
+        await fetchPRComments(pr.number, token); // кэш + дамп (comments + reviews + cross-refs)
+        commentsMirrorState[key] = { updated_at: pr.updated_at, dumped_at: new Date().toISOString() };
+        fs.writeFileSync(commentsMirrorStateFilePath, JSON.stringify(commentsMirrorState, null, 2));
+    } catch (e) {
+        console.warn(`⚠️ comments mirror: PR #${pr.number} не дампится: ${e.message}`);
+    }
 }
 
 async function pushCommentsMirror() {
@@ -673,14 +692,6 @@ async function main() {
         }
 
 
-        // Зеркало комментариев: проход по всем открытым PR до основной логики примеров.
-        // Вспомогательная функция: её сбой не должен ронять основной прогон.
-        try {
-            await mirrorAllOpenPRs(prs, token);
-        } catch (e) {
-            console.warn(`⚠️ comments mirror: проход по всем PR не удался: ${e.message}`);
-        }
-
         let currentGitStatus = 'unknown';
         try {
             const gitStatusPath = path.join(projectRoot, 'dist', 'gitstatus.txt');
@@ -707,6 +718,7 @@ async function main() {
         }
 
         loadPerCommitReviewerCaches();
+        loadCommentsMirrorState();
 
         const prUpdatedAtCacheFilePath = path.join(projectRoot, '.pr-updated-at-no-action.cache');
         let prUpdatedAtCache = {};
@@ -741,6 +753,9 @@ async function main() {
             if (currentRateLimit && currentRateLimit.remaining < 50) {
                 await waitForRateLimitReset(token);
             }
+
+            // Зеркало комментариев: раньше всех «примерных» скипов, чтобы не ждать весь список.
+            await mirrorPRComments(pr, token);
 
             if (currentGitStatus === 'unknown') {
                 console.log(`⚠️ Current git status is unknown. Skipping PR #${pr.number} to avoid infinite regeneration.`);
