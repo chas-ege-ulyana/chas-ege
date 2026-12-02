@@ -162,6 +162,10 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const commentsMirrorRepoDir = path.resolve(projectRoot, '..', 'chas-ege-comments');
 const commentsMirrorDir = path.join(commentsMirrorRepoDir, 'fullJSON');
 
+// Кэш комментариев на прогон: зеркальный проход по всем open PR наполняет его,
+// а основной цикл переиспользует уже добытое, не фетчая повторно.
+const prCommentsCache = new Map();
+
 async function mirrorPRDump(prNum, token, comments) {
     try {
         if (!fs.existsSync(commentsMirrorRepoDir)) return;
@@ -236,6 +240,31 @@ async function fetchPRCrossReferences(prNum, token) {
         }
     }
     return events;
+}
+
+// Зеркальный проход по ВСЕМ открытым PR — независимо от кэшей примеров и gitstatus,
+// чтобы покрылись и [lib]/[script]/[doc] PR (в т.ч. собственные PR Элларии).
+// Комментарии заодно оседают в prCommentsCache: основной цикл их переиспользует.
+async function mirrorAllOpenPRs(prs, token) {
+    if (!fs.existsSync(commentsMirrorRepoDir)) {
+        console.log('ℹ️ comments mirror: репозиторий не найден, проход по всем PR пропускаем.');
+        return;
+    }
+    console.log(`🪞 comments mirror: проход по всем ${prs.length} открытым PR...`);
+    let dumped = 0;
+    let failed = 0;
+    for (const pr of prs) {
+        const rl = await getRateLimit(token);
+        if (rl && rl.remaining < 50) await waitForRateLimitReset(token);
+        try {
+            await fetchPRComments(pr.number, token); // кэш + дамп (comments + reviews + cross-refs)
+            dumped++;
+        } catch (e) {
+            failed++;
+            console.warn(`⚠️ comments mirror: PR #${pr.number} не дампится: ${e.message}`);
+        }
+    }
+    console.log(`🪞 comments mirror: проход завершён (дампов: ${dumped}, ошибок: ${failed}).`);
 }
 
 async function pushCommentsMirror() {
@@ -449,6 +478,7 @@ async function fetchAllPRFiles(prNum, token) {
 }
 
 async function fetchPRComments(prNum, token) {
+    if (prCommentsCache.has(prNum)) return prCommentsCache.get(prNum);
     let comments = [];
     let url = `https://api.github.com/repos/${owner}/${repo}/issues/${prNum}/comments?per_page=100`;
     while (url) {
@@ -491,6 +521,7 @@ async function fetchPRComments(prNum, token) {
             url = null;
         }
     }
+    prCommentsCache.set(prNum, comments);
     await mirrorPRDump(prNum, token, comments);
     return comments;
 }
@@ -641,6 +672,14 @@ async function main() {
             prs.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
         }
 
+
+        // Зеркало комментариев: проход по всем открытым PR до основной логики примеров.
+        // Вспомогательная функция: её сбой не должен ронять основной прогон.
+        try {
+            await mirrorAllOpenPRs(prs, token);
+        } catch (e) {
+            console.warn(`⚠️ comments mirror: проход по всем PR не удался: ${e.message}`);
+        }
 
         let currentGitStatus = 'unknown';
         try {
