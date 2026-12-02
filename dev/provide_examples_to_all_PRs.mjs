@@ -155,22 +155,87 @@ async function getRateLimit(token) {
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 // ─── Зеркало комментариев для Элларии (chas-ege-ellariya/chas-ege-comments) ───
-// Самая простая версия: если комментарии уже добыты (fetchPRComments),
-// пишем их в ../chas-ege-comments/fullJSON/<PR>.json; в конце прогона — push.
+// Если комментарии уже добыты (fetchPRComments), пишем их в
+// ../chas-ege-comments/fullJSON/<PR>.json вместе с вердиктами ревью и
+// перекрёстными упоминаниями; в конце прогона — push.
 // Если репозиторий-зеркало не склонирован — всё молча пропускается.
 const commentsMirrorRepoDir = path.resolve(projectRoot, '..', 'chas-ege-comments');
 const commentsMirrorDir = path.join(commentsMirrorRepoDir, 'fullJSON');
 
-function mirrorCommentsToFile(prNum, comments) {
+async function mirrorPRDump(prNum, token, comments) {
     try {
         if (!fs.existsSync(commentsMirrorRepoDir)) return;
+        // Вердикты ревью и перекрёстные упоминания — отдельные эндпоинты.
+        // null = не добыли (сбой), [] = точно нет; incomplete помечает неполный снимок.
+        let reviews = null;
+        let crossReferences = null;
+        let incomplete = false;
+        try {
+            reviews = await fetchPRReviews(prNum, token);
+        } catch (e) {
+            incomplete = true;
+            console.warn(`⚠️ comments mirror: ревью PR #${prNum} не добыты: ${e.message}`);
+        }
+        try {
+            crossReferences = await fetchPRCrossReferences(prNum, token);
+        } catch (e) {
+            incomplete = true;
+            console.warn(`⚠️ comments mirror: упоминания PR #${prNum} не добыты: ${e.message}`);
+        }
         fs.mkdirSync(commentsMirrorDir, { recursive: true });
         const filePath = path.join(commentsMirrorDir, `${prNum}.json`);
-        const payload = { pr_number: prNum, comments };
+        const payload = {
+            pr_number: prNum,
+            comments,                       // issue comments + review comments (построчные), сырые объекты API
+            reviews,                        // вердикты ревью (/pulls/N/reviews)
+            cross_references: crossReferences, // «%USERNAME% упомянул этот PR в #…»
+            incomplete,
+        };
         fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + '\n');
     } catch (e) {
         console.warn(`⚠️ comments mirror: не удалось записать PR #${prNum}: ${e.message}`);
     }
+}
+
+// Перекрёстные упоминания: timeline-события cross-referenced
+// («%USERNAME% упомянул этот пуллреквест в #5678»). Это не комментарии,
+// а события ленты; источник лежит в source.issue.
+async function fetchPRCrossReferences(prNum, token) {
+    const events = [];
+    let url = `https://api.github.com/repos/${owner}/${repo}/issues/${prNum}/timeline?per_page=100`;
+    while (url) {
+        const response = await fetch(url, {
+            headers: {
+                'Accept': 'application/vnd.github.mockingbird-preview+json',
+                'User-Agent': 'chas-ege-provide-examples-all-prs',
+                ...(token && { 'Authorization': `token ${token}` })
+            }
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+        const data = await response.json();
+        for (const e of data) {
+            if (e.event !== 'cross-referenced') continue;
+            const src = (e.source && e.source.issue) || {};
+            events.push({
+                actor: e.actor ? e.actor.login : null,
+                created_at: e.created_at || null,
+                source_number: src.number || null,
+                source_title: src.title || null,
+                source_url: src.html_url || null,
+                source_is_pr: !!src.pull_request,
+                source_state: src.state || null,
+                source_user: src.user ? src.user.login : null,
+            });
+        }
+        const linkHeader = response.headers.get('link');
+        if (linkHeader) {
+            const nextMatch = linkHeader.match(/<([^>]+)>;\s*rel="next"/);
+            url = nextMatch ? nextMatch[1] : null;
+        } else {
+            url = null;
+        }
+    }
+    return events;
 }
 
 async function pushCommentsMirror() {
@@ -426,7 +491,7 @@ async function fetchPRComments(prNum, token) {
             url = null;
         }
     }
-    mirrorCommentsToFile(prNum, comments);
+    await mirrorPRDump(prNum, token, comments);
     return comments;
 }
 
